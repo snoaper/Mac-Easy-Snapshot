@@ -33,6 +33,7 @@ func runFullScreenChecks() {
     let display = CGRect(x: 0, y: 0, width: 1728, height: 1117)
     let usable = CGRect(x: 0, y: 90, width: 1728, height: 994)
     let shelf = CGRect(x: 1653, y: 0, width: 75, height: 1084)
+    checkEdgeReveal(shelf: shelf)
     let area = ShelfWorkArea(display: display, visible: usable, shelf: shelf)
     func window(_ rect: CGRect, _ number: UInt32 = 1, _ level: Int = 0) -> ScreenWindow {
         ScreenWindow(owner: 123, number: number, frame: rect, level: level)
@@ -64,4 +65,57 @@ func runFullScreenChecks() {
     precondition(fit.fittedFrame(for: fit.besideFrame) == nil)
     precondition(area.fittedFrame(for: area.usable) == nil)
     print("PASS  Native, notched, maximized, borderless, multi-display, split and beside layouts")
+}
+
+private func checkEdgeReveal(shelf: CGRect) {
+    var state = ShelfVisibility(hidden: false)
+    precondition(!state.watchesEdge(enabled: true, mode: .cover))
+    state.setCovered(true)
+    precondition(!state.watchesEdge(enabled: false, mode: .cover))
+    precondition(!state.watchesEdge(enabled: true, mode: .beside))
+    precondition(state.watchesEdge(enabled: true, mode: .cover))
+    state.setHidden(true)
+    precondition(!state.watchesEdge(enabled: true, mode: .cover))
+    state.setHidden(false)
+
+    let rim = CGPoint(x: shelf.maxX - 0.5, y: shelf.midY)
+    let body = CGPoint(x: shelf.midX, y: shelf.midY)
+    let away = CGPoint(x: shelf.minX - 20, y: shelf.midY)
+    let otherDisplay = CGPoint(x: shelf.maxX, y: shelf.midY)
+    let menuBar = CGPoint(x: rim.x, y: shelf.maxY + 1)
+    var edge = ShelfEdgeReveal()
+    func sample(_ point: CGPoint, _ now: Double, down: Bool = false) {
+        edge.update(pointer: point, shelf: shelf, visible: state.visible(at: now, interacting: edge.isOpen),
+                    buttonsDown: down, now: now)
+    }
+
+    for point in [body, otherDisplay, menuBar] {
+        sample(point, 0)
+        sample(point, 0.3)
+        precondition(!edge.isOpen)
+    }
+    sample(rim, 1)
+    sample(away, 1.1)
+    sample(rim, 1.2, down: true)
+    sample(rim, 1.6, down: true)
+    sample(rim, 2)
+    sample(rim, 2.1)
+    precondition(!edge.isOpen)
+    sample(rim, 2.16)
+    precondition(edge.isOpen && state.revealUntil == nil)
+    sample(body, 3)
+    sample(away, 4)
+    sample(body, 4.25)
+    sample(body, 5)
+    precondition(edge.isOpen)
+    state.reveal(at: 6)
+    sample(away, 7)
+    sample(away, 7.5)
+    precondition(!edge.isOpen && state.visible(at: 15.99))
+    sample(body, 15.99)
+    precondition(state.visible(at: 17, interacting: edge.isOpen))
+    sample(away, 18)
+    sample(away, 18.5)
+    precondition(!state.visible(at: 19, interacting: edge.isOpen))
+    print("PASS  Opt-in right edge, dwell, monitor boundaries, drag protection and capture overlap")
 }

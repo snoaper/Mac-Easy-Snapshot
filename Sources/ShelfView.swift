@@ -64,8 +64,15 @@ final class GalleryView: NSView {
     var onCopy: ((Capture) -> Void)?
     var onTrash: ((Capture) -> Void)?
     var onRefresh: (() -> Void)?
-    var onDragEnded: (() -> Void)?
+    var onInteractionEnded: (() -> Void)?
     var isDragging: Bool { dragged != nil }
+    private(set) var isShowingMenu = false
+
+    func showMenu(_ menu: NSMenu, with event: NSEvent, for cell: ShotCell) {
+        isShowingMenu = true
+        defer { isShowingMenu = false; onInteractionEnded?() }
+        NSMenu.popUpContextMenu(menu, with: event, for: cell)
+    }
 
     func clearHover() {
         cells.values.forEach { $0.clearHover() }
@@ -81,7 +88,7 @@ final class GalleryView: NSView {
         } else {
             updateVisibleCells()
         }
-        onDragEnded?()
+        onInteractionEnded?()
     }
 
     func setItems(_ items: [Capture], toTop: Bool) {

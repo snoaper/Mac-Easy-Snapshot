@@ -161,7 +161,7 @@ final class ShotCell: NSView, NSDraggingSource {
         option("Show in Finder", "folder", #selector(reveal))
         menu.addItem(.separator())
         option("Move to Trash", "trash", #selector(trashShot))
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        gallery?.showMenu(menu, with: event, for: self)
     }
 
     @objc private func copyShot() { gallery?.onCopy?(capture) }

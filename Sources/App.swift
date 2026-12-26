@@ -47,11 +47,17 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
     private var workArea: ShelfWorkArea?
     private var displayCheck: Timer?
     private var revealTimer: Timer?
+    private var edgeTimer: Timer?
+    private var edge = ShelfEdgeReveal()
     private var trackingMenu = false
     private var isHidden: Bool { visibility.hidden }
     private var mode: FullScreenMode {
         get { FullScreenMode(rawValue: defaults.string(forKey: "FullScreenMode") ?? "") ?? .cover }
         set { defaults.set(newValue.rawValue, forKey: "FullScreenMode") }
+    }
+    private var revealAtEdge: Bool {
+        get { defaults.bool(forKey: "RevealAtRightEdge") }
+        set { defaults.set(newValue, forKey: "RevealAtRightEdge") }
     }
     private var shouldFit: Bool {
         get { !defaults.bool(forKey: "WindowFittingDisabled") }
@@ -78,7 +84,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
             installHold(on: button)
         }
         installHold(on: shelf)
-        shelf.gallery.onDragEnded = { [weak self] in self?.presentShelf() }
+        shelf.gallery.onInteractionEnded = { [weak self] in self?.presentShelf() }
 
         shelf.deleteAll.onPress = { [weak self] in self?.confirmDeletion() }
         shelf.hide.onPress = { [weak self] in self?.toggleVisibility() }
@@ -167,6 +173,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         guard let screen = NSScreen.screens.first else { return }
         let frame = ShelfStyle.frame(on: screen)
         if panel.frame != frame {
+            edge = ShelfEdgeReveal()
             shelf.gallery.clearHover()
             panel.setFrame(frame, display: true)
         }
@@ -184,6 +191,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
             if force {
                 coverage = nil
                 visibility.setCovered(false)
+                updateEdgeWatch()
                 presentShelf()
             }
             return
@@ -200,8 +208,32 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         if changed || force {
             visibility.setCovered(next != nil)
             if next == nil { revealTimer?.invalidate() }
+            updateEdgeWatch()
             presentShelf()
         }
+    }
+
+    private func updateEdgeWatch() {
+        guard visibility.watchesEdge(enabled: revealAtEdge, mode: mode) else {
+            edgeTimer?.invalidate()
+            edgeTimer = nil
+            edge = ShelfEdgeReveal()
+            return
+        }
+        guard edgeTimer == nil else { return }
+        // A position check leaves the edge clickable by the foreground app.
+        // No global event hook or transparent window is needed.
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let wasOpen = self.edge.isOpen
+            self.edge.update(pointer: NSEvent.mouseLocation, shelf: self.panel.frame,
+                             visible: self.panel.isVisible, buttonsDown: NSEvent.pressedMouseButtons != 0,
+                             now: ProcessInfo.processInfo.systemUptime)
+            if self.edge.isOpen != wasOpen { self.presentShelf() }
+        }
+        edgeTimer = timer
+        timer.tolerance = 0.01
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func revealShelf() {
@@ -221,7 +253,8 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentShelf(raise: Bool = false) {
-        let busy = shelf.gallery.isDragging || (panel.isVisible && trackingMenu)
+        let menuOpen = trackingMenu || shelf.gallery.isShowingMenu
+        let busy = edge.isOpen || shelf.gallery.isDragging || (panel.isVisible && menuOpen)
         let show = visibility.visible(at: ProcessInfo.processInfo.systemUptime, interacting: busy)
         if show {
             let level = max(NSWindow.Level.floating.rawValue, (coverage?.window.level ?? 0) + 1)
@@ -288,12 +321,28 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
             choice.toolTip = option.detail
             if #available(macOS 14.4, *) { choice.subtitle = option.detail }
         }
+        menu.addItem(.separator())
+        let edgeItem = menu.addItem(withTitle: "Reveal at Right Edge", action: #selector(toggleEdgeReveal), keyEquivalent: "")
+        edgeItem.target = self
+        edgeItem.isEnabled = mode == .cover
+        edgeItem.state = edgeItem.isEnabled && revealAtEdge ? .on : .off
+        let detail = edgeItem.isEnabled ? "Pause at the right edge to show the shelf."
+                                        : "Available with “Let Apps Cover the Shelf”."
+        edgeItem.toolTip = detail
+        if #available(macOS 14.4, *) { edgeItem.subtitle = detail }
         if !hasAccess {
             menu.addItem(.separator())
             let access = menu.addItem(withTitle: "Allow Window Resizing…", action: #selector(toggleFitting), keyEquivalent: "")
             access.target = self
         }
         return menu
+    }
+
+    @objc private func toggleEdgeReveal() {
+        guard mode == .cover else { return }
+        revealAtEdge.toggle()
+        updateEdgeWatch()
+        presentShelf()
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {
@@ -414,6 +463,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         displayCheck?.invalidate()
         revealTimer?.invalidate()
+        edgeTimer?.invalidate()
         permissionCheck?.invalidate()
         reservation.stop()
         library.stop()

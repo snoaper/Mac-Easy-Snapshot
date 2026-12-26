@@ -41,6 +41,8 @@ The shelf is about 1.5 cm wide and follows the primary display. A full-screen ap
 - **Let Apps Cover the Shelf** is the default. A full-screen app or a window filling the desktop takes priority. Each new screenshot brings the shelf forward for 10 seconds. Click the menu bar camera to bring it back on demand. A drag can finish before the shelf steps aside. The eye button keeps it hidden until you explicitly show it.
 - **Fill Beside the Shelf** keeps the shelf visible. For a supported full-screen app, Mac Easy Snapshot exits its native full-screen Space and expands the desktop window to the left edge of the shelf. The menu bar and Dock keep their normal desktop behavior. This mode requires **System Settings → Privacy & Security → Accessibility → Mac Easy Snapshot**. If an app cannot be resized or permission is missing, the shelf uses the timed reveal instead.
 
+**Reveal at Right Edge** is off by default. To turn it on, press and hold the shelf or the menu bar camera for half a second. With **Let Apps Cover the Shelf** selected, click **Reveal at Right Edge**. When an app covers the shelf, pause the pointer at the far right where the shelf normally sits. It stays open while you browse, use a menu, or drag an image. Move away and it tucks back after a short pause. A new screenshot still gets its full 10 seconds. The eye button disables edge reveal until you show the shelf again.
+
 Press and hold the shelf or camera to switch modes. You can also right-click the camera and choose **Full Screen**. The choice is saved across launches. The app leaves Split View intact. **Keep Smaller Windows Clear** in the camera menu controls ordinary windows separately. Hiding or quitting restores adjusted windows that you have not moved or resized.
 
 ## Files and privacy
@@ -67,4 +69,4 @@ Run from the root of the repository on a Mac with a graphical login.
 ./Scripts/package.sh               # Package the existing universal build
 ```
 
-The tests cover both full-screen modes, reveal timing, window geometry, preference restoration, file detection, color previews, full-size clipboard copies, incomplete writes, rename handling, safe deletion, native file URLs, scrolling, and a 5,000-item shelf. They use their own settings domain and never change your screenshot destination.
+The tests cover both full-screen modes, right-edge activation, reveal timing, window geometry, preference restoration, file detection, color previews, full-size clipboard copies, incomplete writes, rename handling, safe deletion, native file URLs, scrolling, and a 5,000-item shelf. They use their own settings domain and never change your screenshot destination.

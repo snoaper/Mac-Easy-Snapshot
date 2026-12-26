@@ -44,6 +44,40 @@ struct ShelfVisibility {
     func visible(at now: TimeInterval, interacting: Bool = false) -> Bool {
         !hidden && (!covered || interacting || (revealUntil.map { now < $0 } ?? false))
     }
+
+    func watchesEdge(enabled: Bool, mode: FullScreenMode) -> Bool {
+        enabled && mode == .cover && covered && !hidden
+    }
+}
+
+/// Dwell and dismissal are independent of the ten-second capture timer.
+/// The pointer and the shelf both use AppKit screen coordinates.
+struct ShelfEdgeReveal {
+    private var enteredAt: TimeInterval?
+    private var leftAt: TimeInterval?
+    private(set) var isOpen = false
+
+    mutating func update(pointer: CGPoint, shelf: CGRect, visible: Bool,
+                         buttonsDown: Bool, now: TimeInterval) {
+        if shelf.contains(pointer) {
+            leftAt = nil
+            // A user working in a timed reveal can stay past the deadline.
+            if visible || isOpen {
+                isOpen = true
+                enteredAt = nil
+            } else if pointer.x >= shelf.maxX - 3 && !buttonsDown {
+                if enteredAt == nil { enteredAt = now }
+                if let enteredAt, now >= enteredAt + 0.15 { isOpen = true }
+            } else {
+                enteredAt = nil
+            }
+        } else {
+            enteredAt = nil
+            guard isOpen else { return }
+            if leftAt == nil { leftAt = now }
+            if let leftAt, now >= leftAt + 0.4 { self = Self() }
+        }
+    }
 }
 
 /// Bounds and process IDs are available without recording screen contents.
