@@ -10,6 +10,7 @@ struct Checks {
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
         runWindowReservationChecks()
+        runFullScreenChecks()
         precondition(ShelfStyle.width(points: 3440, millimeters: 801.61) == 64)
         precondition(ShelfStyle.width(points: 1512, millimeters: 0) == 64)
         print("PASS  Display sizing and window layout")

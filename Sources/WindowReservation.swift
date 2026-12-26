@@ -6,20 +6,29 @@ struct ShelfWorkArea: Equatable {
     let display: CGRect
     let usable: CGRect
     let shelf: CGRect
+    let mode: FullScreenMode
+    let fitOrdinary: Bool
 
-    init(display: CGRect, visible: CGRect, shelf: CGRect) {
+    init(display: CGRect, visible: CGRect, shelf: CGRect, mode: FullScreenMode = .cover,
+         fitOrdinary: Bool = true) {
         func topLeft(_ rect: CGRect) -> CGRect {
             CGRect(x: rect.minX, y: display.maxY - rect.maxY, width: rect.width, height: rect.height)
         }
         self.display = topLeft(display)
         self.usable = topLeft(visible)
         self.shelf = topLeft(shelf)
+        self.mode = mode
+        self.fitOrdinary = fitOrdinary
     }
 
     func fittedFrame(for frame: CGRect) -> CGRect? {
         guard !frame.isEmpty, display.insetBy(dx: -1, dy: -1).contains(frame),
-              frame.height < display.height - 1, frame.intersects(shelf),
-              frame.maxX > shelf.minX + 0.5 else { return nil }
+              frame.intersects(shelf), frame.maxX > shelf.minX + 0.5 else { return nil }
+        if fillsDesktop(frame) {
+            guard mode == .beside, !besideFrame.isEmpty else { return nil }
+            return besideFrame
+        }
+        guard fitOrdinary, frame.height < display.height - 1 else { return nil }
         let available = shelf.minX - usable.minX
         guard available > 0 else { return nil }
         var result = frame
@@ -44,6 +53,9 @@ final class WindowReservation: NSObject {
     private let client = WindowClient()
     private var area: ShelfWorkArea?
     private var scanning = false
+    private var fittingFullScreen = false
+    private var pendingExit = false
+    private var inSplitView = false
 
     override init() {
         super.init()
@@ -67,15 +79,38 @@ final class WindowReservation: NSObject {
         _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
     }
 
-    func update(shelfFrame: CGRect?, on screen: NSScreen) {
-        let next = shelfFrame.flatMap { frame in
-            isTrusted ? ShelfWorkArea(display: screen.frame, visible: screen.visibleFrame, shelf: frame) : nil
-        }
+    func update(_ next: ShelfWorkArea?) {
         guard next != area else { return }
         cancelScan()
-        if area != nil { queue.async { [client] in client.restore(on: next?.display) } }
+        if let current = area {
+            let reset = next?.display != current.display || next?.mode != .beside
+            if reset { pendingExit = false }
+            queue.async { [client] in client.restore(on: next?.display, resetExit: reset) }
+        }
         area = next
         schedule()
+    }
+
+    /// Called by the display monitor. Only the opt-in mode can move another
+    /// app out of its native full-screen Space. Keep AX operations off main.
+    func observe(_ coverage: ScreenCoverage?, changed: Bool) {
+        let wasSplit = inSplitView
+        inSplitView = coverage?.kind == .split
+        guard let area else { return }
+        if wasSplit && !inSplitView { schedule() }
+        guard area.mode == .beside else { return }
+        if changed { schedule() }
+        guard !fittingFullScreen, NSEvent.pressedMouseButtons == 0,
+              pendingExit || changed || coverage?.kind == .fullScreen else { return }
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        fittingFullScreen = true
+        queue.async { [self] in
+            let waiting = client.fitFullScreen(coverage, front: front, in: area)
+            DispatchQueue.main.async {
+                self.fittingFullScreen = false
+                self.pendingExit = waiting && self.area?.mode == .beside
+            }
+        }
     }
 
     func stop() {
@@ -95,7 +130,7 @@ final class WindowReservation: NSObject {
     }
 
     @objc private func scan() {
-        guard let area else { return }
+        guard let area, !inSplitView else { return }
         guard !scanning, NSEvent.pressedMouseButtons == 0 else { schedule(); return }
         let apps = NSWorkspace.shared.runningApplications.filter {
             $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != getpid()
@@ -123,6 +158,54 @@ private final class WindowClient {
     }
     private var adjustments = [AXUIElement: Adjustment]()
     private var observers = [pid_t: AXObserver]()
+
+    private struct Exiting {
+        let pid: pid_t
+        let window: AXUIElement
+        let started = ProcessInfo.processInfo.systemUptime
+    }
+    private var exiting: Exiting?
+    private var attempted: CGWindowID?
+
+    /// macOS can report success when resizing a native full-screen window
+    /// but ignore the size. Ask the focused window to return to its desktop,
+    /// wait for the Space transition, then fit that exact window.
+    func fitFullScreen(_ coverage: ScreenCoverage?, front: pid_t?, in area: ShelfWorkArea) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        if let exit = exiting {
+            let elapsed = ProcessInfo.processInfo.systemUptime - exit.started
+            guard elapsed < 4, front == exit.pid else { exiting = nil; return false }
+            guard elapsed > 0.55, isOrdinary(exit.window), let frame = frame(of: exit.window),
+                  area.display.insetBy(dx: -2, dy: -2).contains(frame),
+                  let focused = read(AXUIElementCreateApplication(exit.pid), kAXFocusedWindowAttribute),
+                  CFEqual(focused, exit.window), !area.besideFrame.isEmpty else { return true }
+            if frame != area.besideFrame, apply(area.besideFrame, to: exit.window, replacing: frame) {
+                remember(exit.window, pid: exit.pid, original: frame, requested: area.besideFrame)
+            }
+            exiting = nil
+            attempted = nil
+            return false
+        }
+
+        guard let cover = coverage, cover.kind == .fullScreen else { attempted = nil; return false }
+        let target = cover.window
+        guard target.level == 0, target.owner == front, attempted != target.number else { return false }
+        let app = AXUIElementCreateApplication(target.owner)
+        guard let focus = read(app, kAXFocusedWindowAttribute),
+              CFGetTypeID(focus) == AXUIElementGetTypeID() else { return false }
+        let window = focus as! AXUIElement
+        guard read(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+              let frame = frame(of: window), frame.insetBy(dx: -3, dy: -3).contains(target.frame),
+              target.frame.insetBy(dx: -3, dy: -3).contains(frame),
+              read(window, "AXFullScreen") as? Bool == true,
+              writable(window, "AXFullScreen"), writable(window, kAXSizeAttribute) else { return false }
+
+        attempted = target.number
+        guard AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanFalse) == .success
+        else { return false }
+        exiting = Exiting(pid: target.owner, window: window)
+        return true
+    }
 
     func fitWindows(in area: ShelfWorkArea, pids: Set<pid_t>) {
         guard AXIsProcessTrusted() else { return }
@@ -152,7 +235,7 @@ private final class WindowClient {
                 if frame(of: window) == nil { adjustments.removeValue(forKey: window) }
             }
             for window in windows {
-                guard let frame = frame(of: window), let adjusted = area.fittedFrame(for: frame),
+                guard window != exiting?.window, let frame = frame(of: window), let adjusted = area.fittedFrame(for: frame),
                       visible.contains(where: { bounds in
                           // Quartz and AX can round Retina boundaries differently.
                           bounds.insetBy(dx: -1, dy: -1).contains(frame) &&
@@ -160,17 +243,24 @@ private final class WindowClient {
                       }),
                       adjustments[window]?.skip(frame) != true, isOrdinary(window) else { continue }
                 if apply(adjusted, to: window, replacing: frame) {
-                    // Apps may clamp a resize to their minimum supported width.
-                    let actual = self.frame(of: window) ?? adjusted
-                    let clamped = actual.origin == frame.origin && actual.height == frame.height
-                        && actual.width > adjusted.width && actual.width < frame.width
-                    adjustments[window] = Adjustment(original: frame, applied: clamped ? actual : adjusted, pid: pid)
+                    remember(window, pid: pid, original: frame, requested: adjusted)
                 }
             }
         }
     }
 
-    func restore(on display: CGRect?) {
+    private func remember(_ window: AXUIElement, pid: pid_t, original: CGRect, requested: CGRect) {
+        // AppKit sometimes shortens a maximized window by one point, and
+        // some apps enforce a larger minimum size. Save the actual bounds
+        // so that Hide can restore exactly what we changed.
+        let actual = frame(of: window) ?? requested
+        let applied = actual == original ? requested : actual
+        let before = adjustments[window].flatMap { $0.applied == original ? $0.original : nil } ?? original
+        adjustments[window] = Adjustment(original: before, applied: applied, pid: pid)
+    }
+
+    func restore(on display: CGRect?, resetExit: Bool = true) {
+        if resetExit { exiting = nil; attempted = nil }
         for pid in observers.keys { unwatch(pid) }
         defer { adjustments.removeAll() }
         guard AXIsProcessTrusted() else { return }
@@ -227,15 +317,32 @@ private final class WindowClient {
         return result
     }
 
+    private func writable(_ window: AXUIElement, _ name: String) -> Bool {
+        var flag: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(window, name as CFString, &flag) == .success && flag.boolValue
+    }
+
     private func apply(_ target: CGRect, to window: AXUIElement, replacing frame: CGRect) -> Bool {
-        // A fit changes only one attribute, to avoid partially applied moves.
-        var target = target
         let move = target.origin != frame.origin
-        let attribute = (move ? kAXPositionAttribute : kAXSizeAttribute) as CFString
-        var writable: DarwinBoolean = false
-        guard AXUIElementIsAttributeSettable(window, attribute, &writable) == .success, writable.boolValue,
-              let value = move ? AXValueCreate(.cgPoint, &target.origin) : AXValueCreate(.cgSize, &target.size)
-        else { return false }
-        return AXUIElementSetAttributeValue(window, attribute, value) == .success
+        let resize = target.size != frame.size
+        guard !move || writable(window, kAXPositionAttribute),
+              !resize || writable(window, kAXSizeAttribute) else { return false }
+        func place(_ point: CGPoint) -> Bool {
+            var point = point
+            guard let position = AXValueCreate(.cgPoint, &point) else { return false }
+            return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) == .success
+        }
+        if move && !place(target.origin) { return false }
+        if resize {
+            var size = target.size
+            guard let value = AXValueCreate(.cgSize, &size),
+                  AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) == .success else {
+                if move { _ = place(frame.origin) }
+                return false
+            }
+            // AppKit sometimes clamps a move until the window has been resized.
+            if move && self.frame(of: window)?.origin != target.origin { _ = place(target.origin) }
+        }
+        return true
     }
 }

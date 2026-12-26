@@ -32,8 +32,16 @@ cd Mac-Easy-Snapshot
 | Scroll | Browse earlier screenshots, newest first. |
 | **Delete all** | Confirm to move the listed screenshots to the Trash. Copies you made elsewhere stay put. |
 | **Hide** | Hide the whole strip. Capturing and copying continue. Click the camera in the menu bar to bring it back. |
+| Press and hold the shelf or the menu bar camera for half a second | Open **Full Screen** settings. Moving a thumbnail starts a drag as usual. |
 
-The strip is about 1.5 cm wide, calculated from the primary display’s reported size. To keep ordinary app windows clear of it, click the menu bar camera, choose **Allow Window Resizing…**, and enable **Mac Easy Snapshot** in **System Settings → Privacy & Security → Accessibility**. This permission is optional. Without it, the shelf floats above windows. Full-screen apps, fixed-size windows, and windows spanning displays may still overlap. Hiding or quitting restores windows that have not been repositioned since the app adjusted them.
+## Full-screen settings
+
+The shelf is about 1.5 cm wide and follows the primary display. A full-screen app on another display leaves it alone.
+
+- **Let Apps Cover the Shelf** is the default. A full-screen app or a window filling the desktop takes priority. Each new screenshot brings the shelf forward for 10 seconds. Click the menu bar camera to bring it back on demand. A drag can finish before the shelf steps aside. The eye button keeps it hidden until you explicitly show it.
+- **Fill Beside the Shelf** keeps the shelf visible. For a supported full-screen app, Mac Easy Snapshot exits its native full-screen Space and expands the desktop window to the left edge of the shelf. The menu bar and Dock keep their normal desktop behavior. This mode requires **System Settings → Privacy & Security → Accessibility → Mac Easy Snapshot**. If an app cannot be resized or permission is missing, the shelf uses the timed reveal instead.
+
+Press and hold the shelf or camera to switch modes. You can also right-click the camera and choose **Full Screen**. The choice is saved across launches. The app leaves Split View intact. **Keep Smaller Windows Clear** in the camera menu controls ordinary windows separately. Hiding or quitting restores adjusted windows that you have not moved or resized.
 
 ## Files and privacy
 
@@ -59,4 +67,4 @@ Run from the root of the repository on a Mac with a graphical login.
 ./Scripts/package.sh               # Package the existing universal build
 ```
 
-The tests cover window geometry, preference restoration, file detection, color previews, full-size clipboard copies, incomplete writes, rename handling, safe deletion, native file URLs, scrolling, and a 5,000-item shelf. They use their own settings domain and never change your screenshot destination.
+The tests cover both full-screen modes, reveal timing, window geometry, preference restoration, file detection, color previews, full-size clipboard copies, incomplete writes, rename handling, safe deletion, native file URLs, scrolling, and a 5,000-item shelf. They use their own settings domain and never change your screenshot destination.

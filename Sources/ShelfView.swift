@@ -64,6 +64,13 @@ final class GalleryView: NSView {
     var onCopy: ((Capture) -> Void)?
     var onTrash: ((Capture) -> Void)?
     var onRefresh: (() -> Void)?
+    var onDragEnded: (() -> Void)?
+    var isDragging: Bool { dragged != nil }
+
+    func clearHover() {
+        cells.values.forEach { $0.clearHover() }
+        dismissPreview()
+    }
 
     func beginDrag(_ sender: ShotCell) { dragged = sender; dismissPreview() }
     func endDrag() {
@@ -74,6 +81,7 @@ final class GalleryView: NSView {
         } else {
             updateVisibleCells()
         }
+        onDragEnded?()
     }
 
     func setItems(_ items: [Capture], toTop: Bool) {
@@ -124,7 +132,8 @@ final class GalleryView: NSView {
     }
 
     func showPreview(_ data: PreviewData, from cell: ShotCell) {
-        guard let window, let screen = window.screen, cell.window === window else { return }
+        guard let window, window.isVisible, window.isOnActiveSpace,
+              let screen = window.screen, cell.window === window else { return }
         let anchor = window.convertToScreen(cell.convert(cell.bounds, to: nil))
         let usable = screen.visibleFrame.insetBy(dx: 10, dy: 8)
         let imageSize = ShelfStyle.fit(data.image.size, in: CGRect(x: 0, y: 0, width: 312, height: 280)).size
@@ -133,6 +142,7 @@ final class GalleryView: NSView {
                              y: max(usable.minY, min(usable.maxY - size.height, anchor.midY - size.height/2)))
         previewOwner = cell
         previewView.data = data
+        previewPanel.level = .init(rawValue: window.level.rawValue + 1)
         previewPanel.setFrame(CGRect(origin: origin, size: size), display: false)
         previewView.needsDisplay = true
         previewPanel.orderFrontRegardless()

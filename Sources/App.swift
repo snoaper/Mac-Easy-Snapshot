@@ -42,9 +42,16 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
     private var hasAccess = false
     private var lastError: String?
     private var clearing = false
-    private var isHidden: Bool {
-        get { defaults.bool(forKey: "ShelfHidden") }
-        set { defaults.set(newValue, forKey: "ShelfHidden") }
+    private lazy var visibility = ShelfVisibility(hidden: defaults.bool(forKey: "ShelfHidden"))
+    private var coverage: ScreenCoverage?
+    private var workArea: ShelfWorkArea?
+    private var displayCheck: Timer?
+    private var revealTimer: Timer?
+    private var trackingMenu = false
+    private var isHidden: Bool { visibility.hidden }
+    private var mode: FullScreenMode {
+        get { FullScreenMode(rawValue: defaults.string(forKey: "FullScreenMode") ?? "") ?? .cover }
+        set { defaults.set(newValue.rawValue, forKey: "FullScreenMode") }
     }
     private var shouldFit: Bool {
         get { !defaults.bool(forKey: "WindowFittingDisabled") }
@@ -68,7 +75,10 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
             icon?.isTemplate = true
             button.image = icon
             button.setAccessibilityLabel("Mac Easy Snapshot")
+            installHold(on: button)
         }
+        installHold(on: shelf)
+        shelf.gallery.onDragEnded = { [weak self] in self?.presentShelf() }
 
         shelf.deleteAll.onPress = { [weak self] in self?.confirmDeletion() }
         shelf.hide.onPress = { [weak self] in self?.toggleVisibility() }
@@ -78,7 +88,12 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         shelf.gallery.onTrash = { [weak self] in self?.trash([$0]) }
         library.onChange = { [weak self] shots, fresh in
             guard let self else { return }
-            if !self.isHidden { self.shelf.show(shots, toTop: fresh) }
+            if !self.isHidden {
+                self.shelf.show(shots, toTop: fresh)
+                // onChange is independent of pasteboard write success. Edits,
+                // removals, renames and cold launches must never open the shelf.
+                if fresh { self.revealShelf() }
+            }
             self.updateTooltip()
         }
         library.onCopied = { [weak self] shot, automatic in
@@ -93,9 +108,16 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         position()
         let center = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.didWakeNotification, NSWorkspace.activeSpaceDidChangeNotification,
-                      NSWorkspace.screensDidWakeNotification] {
+                      NSWorkspace.screensDidWakeNotification, NSWorkspace.didActivateApplicationNotification,
+                      NSWorkspace.didHideApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             center.addObserver(self, selector: #selector(workspaceChanged), name: event, object: nil)
         }
+        // A borderless player or an ordinary Zoom/Fill action need not switch
+        // apps or Spaces. Also catch the end of animated Space transitions.
+        displayCheck = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { [weak self] _ in
+            self?.inspectWindows()
+        }
+        displayCheck?.tolerance = 0.10
         // TCC can grant access while the app is running. No relaunch needed.
         permissionCheck = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             self?.checkPermission()
@@ -128,8 +150,10 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
 
     private func updateTooltip() {
         let count = library.shots.count
-        let text = isHidden ? "Click to show Mac Easy Snapshot" : "Mac Easy Snapshot • \(count) \(count == 1 ? "screenshot" : "screenshots")"
-        statusItem.button?.toolTip = lastError ?? text
+        let text = isHidden || !panel.isVisible
+            ? "Click to show Mac Easy Snapshot"
+            : "Mac Easy Snapshot • \(count) \(count == 1 ? "screenshot" : "screenshots")"
+        statusItem.button?.toolTip = lastError ?? text + "\nPress and hold for full-screen settings."
     }
 
     @objc private func workspaceChanged(_ notification: Notification) {
@@ -142,19 +166,78 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
     private func position() {
         guard let screen = NSScreen.screens.first else { return }
         let frame = ShelfStyle.frame(on: screen)
-        shelf.gallery.dismissPreview()
-        panel.setFrame(frame, display: true)
-        if isHidden {
-            panel.orderOut(nil)
-        } else {
-            panel.orderFrontRegardless()
+        if panel.frame != frame {
+            shelf.gallery.clearHover()
+            panel.setFrame(frame, display: true)
         }
-        reservation.update(shelfFrame: !isHidden && shouldFit ? frame : nil, on: screen)
+        let area = ShelfWorkArea(display: screen.frame, visible: screen.visibleFrame, shelf: frame,
+                                 mode: mode, fitOrdinary: shouldFit)
+        workArea = area
+        let manage = !isHidden && hasAccess && (shouldFit || mode == .beside)
+        reservation.update(manage ? area : nil)
+        inspectWindows(force: true)
+    }
+
+    private func inspectWindows(force: Bool = false) {
+        guard let area = workArea else { return }
+        if isHidden {
+            if force {
+                coverage = nil
+                visibility.setCovered(false)
+                presentShelf()
+            }
+            return
+        }
+        // Preserve the last known state if WindowServer is temporarily unavailable.
+        let next: ScreenCoverage?
+        if let windows = ScreenWindow.onScreen() { next = area.coverage(of: windows) }
+        else { next = coverage }
+        let changed = next != coverage
+        coverage = next
+        // Keep the reservation alive when the shelf steps behind another
+        // window. Only an explicit Hide should restore managed windows.
+        reservation.observe(next, changed: changed || force)
+        if changed || force {
+            visibility.setCovered(next != nil)
+            if next == nil { revealTimer?.invalidate() }
+            presentShelf()
+        }
+    }
+
+    private func revealShelf() {
+        guard !isHidden else { return }
+        inspectWindows()
+        let now = ProcessInfo.processInfo.systemUptime
+        visibility.reveal(at: now)
+        revealTimer?.invalidate()
+        if let end = visibility.revealUntil {
+            let timer = Timer(timeInterval: max(0, end - now), repeats: false) { [weak self] _ in
+                self?.presentShelf()
+            }
+            revealTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        presentShelf(raise: true)
+    }
+
+    private func presentShelf(raise: Bool = false) {
+        let busy = shelf.gallery.isDragging || (panel.isVisible && trackingMenu)
+        let show = visibility.visible(at: ProcessInfo.processInfo.systemUptime, interacting: busy)
+        if show {
+            let level = max(NSWindow.Level.floating.rawValue, (coverage?.window.level ?? 0) + 1)
+            if panel.level.rawValue != level { panel.level = NSWindow.Level(rawValue: level) }
+            if !panel.isVisible || !panel.isOnActiveSpace || raise { panel.orderFrontRegardless() }
+        } else {
+            shelf.gallery.clearHover()
+            if panel.isVisible { panel.orderOut(nil) }
+        }
         updateTooltip()
     }
 
     @objc private func toggleVisibility() {
-        isHidden.toggle()
+        visibility.setHidden(!isHidden)
+        defaults.set(isHidden, forKey: "ShelfHidden")
+        revealTimer?.invalidate()
         if isHidden {
             shelf.show([], toTop: true)
             shelf.gallery.cache.clear()
@@ -162,18 +245,69 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
             shelf.show(library.shots, toTop: true)
         }
         position()
+        if !isHidden { revealShelf() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if isHidden { toggleVisibility() }
+        if isHidden { toggleVisibility() } else { revealShelf() }
         return true
+    }
+
+    private func installHold(on view: NSView) {
+        let hold = NSPressGestureRecognizer(target: self, action: #selector(held(_:)))
+        hold.minimumPressDuration = 0.5
+        hold.allowableMovement = 3
+        hold.buttonMask = 1
+        view.addGestureRecognizer(hold)
+    }
+
+    @objc private func held(_ gesture: NSPressGestureRecognizer) {
+        guard gesture.state == .began, let source = gesture.view else { return }
+        shelf.gallery.clearHover()
+        trackingMenu = true
+        defer { trackingMenu = false; presentShelf() }
+        let menu = fullScreenMenu()
+        let point: NSPoint
+        if source === shelf {
+            point = NSPoint(x: -menu.size.width - 6, y: gesture.location(in: shelf).y + 22)
+        } else {
+            point = NSPoint(x: 0, y: source.isFlipped ? source.bounds.maxY + 4 : -4)
+        }
+        menu.popUp(positioning: nil, at: point, in: source)
+    }
+
+    private func fullScreenMenu() -> NSMenu {
+        let menu = NSMenu(title: "Full Screen")
+        menu.autoenablesItems = false
+        menu.addItem(.sectionHeader(title: "Full Screen"))
+        for option in FullScreenMode.allCases {
+            let choice = menu.addItem(withTitle: option.title, action: #selector(selectMode(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.representedObject = option.rawValue
+            choice.state = option == mode ? .on : .off
+            choice.toolTip = option.detail
+            if #available(macOS 14.4, *) { choice.subtitle = option.detail }
+        }
+        if !hasAccess {
+            menu.addItem(.separator())
+            let access = menu.addItem(withTitle: "Allow Window Resizing…", action: #selector(toggleFitting), keyEquivalent: "")
+            access.target = self
+        }
+        return menu
+    }
+
+    @objc private func selectMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let chosen = FullScreenMode(rawValue: raw) else { return }
+        mode = chosen
+        if chosen == .beside && !reservation.isTrusted { requestWindowAccess() }
+        position()
     }
 
     @objc private func menuBarClicked() {
         guard let button = statusItem.button else { return }
-        if isHidden && NSApp.currentEvent?.type != .rightMouseUp && NSApp.currentEvent?.modifierFlags.contains(.control) != true {
-            toggleVisibility()
-            return
+        if NSApp.currentEvent?.type != .rightMouseUp && NSApp.currentEvent?.modifierFlags.contains(.control) != true {
+            if isHidden { toggleVisibility(); return }
+            if !panel.isVisible { revealShelf(); return }
         }
 
         let menu = NSMenu()
@@ -197,13 +331,18 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         add("Open Screenshots Folder", "folder", #selector(openFolder))
         add("Delete All…", "trash", #selector(confirmDeletion), enabled: !library.shots.isEmpty && !clearing)
         menu.addItem(.separator())
-        add(hasAccess ? "Keep Windows Clear" : "Allow Window Resizing…", "rectangle.righthalf.inset.filled",
+        add("Full Screen", "arrow.up.left.and.arrow.down.right", nil)
+        menu.items.last?.submenu = fullScreenMenu()
+        add(hasAccess ? "Keep Smaller Windows Clear" : "Allow Window Resizing…", "rectangle.righthalf.inset.filled",
             #selector(toggleFitting), checked: hasAccess && shouldFit)
         menu.addItem(.separator())
         add("Quit Mac Easy Snapshot", "power", #selector(quit))
+        trackingMenu = true
         statusItem.menu = menu
         button.performClick(nil)
         statusItem.menu = nil
+        trackingMenu = false
+        presentShelf()
     }
 
     @objc private func capture() {
@@ -224,12 +363,16 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
             shouldFit.toggle()
         } else {
             shouldFit = true
-            reservation.requestAccess()
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                NSWorkspace.shared.open(url)
-            }
+            requestWindowAccess()
         }
         position()
+    }
+
+    private func requestWindowAccess() {
+        reservation.requestAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func confirmDeletion() {
@@ -269,6 +412,8 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 
     func applicationWillTerminate(_ notification: Notification) {
+        displayCheck?.invalidate()
+        revealTimer?.invalidate()
         permissionCheck?.invalidate()
         reservation.stop()
         library.stop()
