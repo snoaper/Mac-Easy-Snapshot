@@ -1,0 +1,62 @@
+<img src="Resources/AppIcon.png" alt="" width="84" align="right">
+
+# Mac Easy Snapshot
+
+Take a screenshot and paste it immediately with **⌘V**. A slim gray shelf keeps your screenshots on the right edge of your main display, ready to drag into a chat, a document, or a Finder folder. Your Desktop stays clear. Thumbnails, hover previews, pasted images, and dragged files retain their color.
+
+**macOS 14 or later** · Swift and AppKit · Apple silicon and Intel · No third-party dependencies
+
+## Install
+
+Download the universal ZIP from the [latest release](https://github.com/snoaper/Mac-Easy-Snapshot/releases/latest), unzip it, and double-click **Install.command**. The installer puts the app in your Applications folder and starts it at login. Opening **Mac Easy Snapshot.app** directly works for a single session.
+
+The download is locally signed and has no Apple notarization. If your Mac blocks downloaded apps, you can build it locally with the Xcode Command Line Tools installed.
+
+```sh
+git clone https://github.com/snoaper/Mac-Easy-Snapshot.git
+cd Mac-Easy-Snapshot
+./Scripts/install.sh
+```
+
+## Use the shelf
+
+| Action | Result |
+| --- | --- |
+| **⇧⌘4** | Select an area. Press Space before clicking to capture a window. |
+| **⇧⌘3** | Capture each display. The shelf keeps both files on a dual-display Mac and copies the main display image. |
+| **⇧⌘5** | Open the macOS Screenshot toolbar. |
+| Hover over a thumbnail | See a larger color preview with the capture time and pixel dimensions. |
+| Click a thumbnail | Copy the full-size image again. |
+| Drag a thumbnail | Drop a file copy into any app that accepts image files. The original stays on the shelf. |
+| Right-click a thumbnail | Copy, open, reveal in Finder, or move that screenshot to the Trash. |
+| Scroll | Browse earlier screenshots, newest first. |
+| **Delete all** | Confirm to move the listed screenshots to the Trash. Copies you made elsewhere stay put. |
+| **Hide** | Hide the whole strip. Capturing and copying continue. Click the camera in the menu bar to bring it back. |
+
+The strip is about 1.5 cm wide, calculated from the primary display’s reported size. To keep ordinary app windows clear of it, click the menu bar camera, choose **Allow Window Resizing…**, and enable **Mac Easy Snapshot** in **System Settings → Privacy & Security → Accessibility**. This permission is optional. Without it, the shelf floats above windows. Full-screen apps, fixed-size windows, and windows spanning displays may still overlap. Hiding or quitting restores windows that have not been repositioned since the app adjusted them.
+
+## Files and privacy
+
+- The app sets the standard macOS screenshot destination to `~/Pictures/Screenshot Shelf` and turns off the floating screenshot thumbnail while it runs. The menu bar camera opens this folder. Quitting restores the previous settings and respects changes you made in the system toolbar.
+- The shelf watches that directory for images tagged by macOS as screenshots. Existing files are loaded on launch without replacing your clipboard. The app writes image data to the clipboard and never reads the contents of your clipboard.
+- Standard saved screenshots appear on the shelf. Holding **Control** with a screenshot shortcut tells macOS to send the image directly to the clipboard without creating a file. Those captures stay clipboard-only.
+- Screen recordings can share the screenshot destination. The shelf ignores video files and untagged images. If you change destinations in the system toolbar, choose **Restore Screenshot Capture** from the camera menu to resume.
+- No screen recording permission, online account, telemetry, or network access is needed. The program does not upload screenshots.
+- The installer adds a per-user login item at `~/Library/LaunchAgents/uk.snoaper.screenshot-shelf.plist`. **Quit Mac Easy Snapshot** stops it until next login or manual launch.
+
+## Uninstall
+
+Double-click **Uninstall.command** in the release folder, or run `./Scripts/install.sh --uninstall` from the source directory. The app and login item are removed. Your screenshots remain in the Pictures folder.
+
+## Development
+
+Run from the root of the repository on a Mac with a graphical login.
+
+```sh
+./Scripts/test.sh                  # Isolated fixtures, private test clipboard
+./Scripts/build.sh                 # Native build in .build/
+./Scripts/build.sh --universal     # Apple silicon and Intel
+./Scripts/package.sh               # Package the existing universal build
+```
+
+The tests cover window geometry, preference restoration, file detection, color previews, full-size clipboard copies, incomplete writes, rename handling, safe deletion, native file URLs, scrolling, and a 5,000-item shelf. They use their own settings domain and never change your screenshot destination.

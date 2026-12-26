@@ -1,0 +1,241 @@
+import AppKit
+import ApplicationServices
+
+// Accessibility and Quartz use a top-left origin on the primary display.
+struct ShelfWorkArea: Equatable {
+    let display: CGRect
+    let usable: CGRect
+    let shelf: CGRect
+
+    init(display: CGRect, visible: CGRect, shelf: CGRect) {
+        func topLeft(_ rect: CGRect) -> CGRect {
+            CGRect(x: rect.minX, y: display.maxY - rect.maxY, width: rect.width, height: rect.height)
+        }
+        self.display = topLeft(display)
+        self.usable = topLeft(visible)
+        self.shelf = topLeft(shelf)
+    }
+
+    func fittedFrame(for frame: CGRect) -> CGRect? {
+        guard !frame.isEmpty, display.insetBy(dx: -1, dy: -1).contains(frame),
+              frame.height < display.height - 1, frame.intersects(shelf),
+              frame.maxX > shelf.minX + 0.5 else { return nil }
+        let available = shelf.minX - usable.minX
+        guard available > 0 else { return nil }
+        var result = frame
+        // Keep floating windows at their original size. Leave the left edge of
+        // maximized windows alone, including any Dock or Stage Manager inset.
+        let tiled = frame.height >= usable.height - 2 && frame.width >= usable.width * 0.25
+        if frame.width <= available && !tiled {
+            result.origin.x = shelf.minX - frame.width
+        } else {
+            result.size.width = shelf.minX - frame.minX
+        }
+        return result.isEmpty ? nil : result
+    }
+}
+
+private let windowChanged = Notification.Name("Shelf.WindowGeometryChanged")
+
+/// All public operations are called on the main thread. Other applications can
+/// stall during AX calls, so keep those calls off the shelf's UI thread.
+final class WindowReservation: NSObject {
+    private let queue = DispatchQueue(label: "Shelf.WindowReservation", qos: .userInitiated)
+    private let client = WindowClient()
+    private var area: ShelfWorkArea?
+    private var scanning = false
+
+    override init() {
+        super.init()
+        let center = NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.didActivateApplicationNotification,
+                      NSWorkspace.didLaunchApplicationNotification,
+                      NSWorkspace.didTerminateApplicationNotification,
+                      NSWorkspace.didUnhideApplicationNotification,
+                      NSWorkspace.activeSpaceDidChangeNotification,
+                      NSWorkspace.didWakeNotification] {
+            center.addObserver(self, selector: #selector(schedule(_:)), name: event, object: nil)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(schedule(_:)),
+                                               name: windowChanged, object: nil)
+    }
+
+    var isTrusted: Bool { AXIsProcessTrusted() }
+
+    func requestAccess() {
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+    }
+
+    func update(shelfFrame: CGRect?, on screen: NSScreen) {
+        let next = shelfFrame.flatMap { frame in
+            isTrusted ? ShelfWorkArea(display: screen.frame, visible: screen.visibleFrame, shelf: frame) : nil
+        }
+        guard next != area else { return }
+        cancelScan()
+        if area != nil { queue.async { [client] in client.restore(on: next?.display) } }
+        area = next
+        schedule()
+    }
+
+    func stop() {
+        area = nil
+        cancelScan()
+        queue.sync { client.restore(on: nil) }
+    }
+
+    private func cancelScan() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(scan), object: nil)
+    }
+
+    @objc private func schedule(_ notification: Notification? = nil) {
+        guard area != nil else { return }
+        cancelScan()
+        perform(#selector(scan), with: nil, afterDelay: 0.18)
+    }
+
+    @objc private func scan() {
+        guard let area else { return }
+        guard !scanning, NSEvent.pressedMouseButtons == 0 else { schedule(); return }
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != getpid()
+        }
+        let pids = Set(apps.map(\.processIdentifier))
+        scanning = true
+        queue.async { [self] in
+            client.fitWindows(in: area, pids: pids)
+            DispatchQueue.main.async { self.scanning = false }
+        }
+    }
+}
+
+private final class WindowClient {
+    private struct Adjustment {
+        let original: CGRect
+        let applied: CGRect
+        let pid: pid_t
+        let when = ProcessInfo.processInfo.systemUptime
+
+        func skip(_ frame: CGRect) -> Bool {
+            // Some window managers immediately reapply their own layout.
+            frame == applied || ProcessInfo.processInfo.systemUptime - when < 0.8
+        }
+    }
+    private var adjustments = [AXUIElement: Adjustment]()
+    private var observers = [pid_t: AXObserver]()
+
+    func fitWindows(in area: ShelfWorkArea, pids: Set<pid_t>) {
+        guard AXIsProcessTrusted() else { return }
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.15)
+        for pid in observers.keys where !pids.contains(pid) { unwatch(pid) }
+        adjustments = adjustments.filter { pids.contains($0.value.pid) }
+        for pid in pids where observers[pid] == nil { watch(pid) }
+
+        // WindowServer metadata narrows AX work to apps with a visible normal
+        // window actually crossing the shelf. No screen pixels are captured.
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                        kCGNullWindowID) as? [[String: Any]] else { return }
+        var candidates = [pid_t: [CGRect]]()
+        for window in windows {
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
+                  window[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds),
+                  area.fittedFrame(for: frame) != nil else { continue }
+            candidates[pid, default: []].append(frame)
+        }
+        for (pid, visible) in candidates {
+            let app = AXUIElementCreateApplication(pid)
+            guard let windows = read(app, kAXWindowsAttribute) as? [AXUIElement] else { continue }
+            // Keep records for windows in other Spaces, but release closed ones.
+            for (window, change) in adjustments where change.pid == pid && !windows.contains(window) {
+                if frame(of: window) == nil { adjustments.removeValue(forKey: window) }
+            }
+            for window in windows {
+                guard let frame = frame(of: window), let adjusted = area.fittedFrame(for: frame),
+                      visible.contains(where: { bounds in
+                          // Quartz and AX can round Retina boundaries differently.
+                          bounds.insetBy(dx: -1, dy: -1).contains(frame) &&
+                          frame.insetBy(dx: -1, dy: -1).contains(bounds)
+                      }),
+                      adjustments[window]?.skip(frame) != true, isOrdinary(window) else { continue }
+                if apply(adjusted, to: window, replacing: frame) {
+                    // Apps may clamp a resize to their minimum supported width.
+                    let actual = self.frame(of: window) ?? adjusted
+                    let clamped = actual.origin == frame.origin && actual.height == frame.height
+                        && actual.width > adjusted.width && actual.width < frame.width
+                    adjustments[window] = Adjustment(original: frame, applied: clamped ? actual : adjusted, pid: pid)
+                }
+            }
+        }
+    }
+
+    func restore(on display: CGRect?) {
+        for pid in observers.keys { unwatch(pid) }
+        defer { adjustments.removeAll() }
+        guard AXIsProcessTrusted() else { return }
+        for (window, change) in adjustments {
+            guard change.applied != change.original, display?.contains(change.original) != false,
+                  frame(of: window) == change.applied, isOrdinary(window) else { continue }
+            _ = apply(change.original, to: window, replacing: change.applied)
+        }
+    }
+
+    private func watch(_ pid: pid_t) {
+        var observer: AXObserver?
+        guard AXObserverCreate(pid, { _, _, _, _ in
+            NotificationCenter.default.post(name: windowChanged, object: nil)
+        }, &observer) == .success, let observer else { return }
+        let app = AXUIElementCreateApplication(pid)
+        var registered = false
+        for event in [kAXWindowCreatedNotification, kAXWindowMovedNotification,
+                      kAXWindowResizedNotification, kAXWindowDeminiaturizedNotification,
+                      kAXMovedNotification, kAXResizedNotification,
+                      kAXFocusedWindowChangedNotification] {
+            let result = AXObserverAddNotification(observer, app, event as CFString, nil)
+            if result == .cannotComplete { break }
+            if result == .success { registered = true }
+        }
+        guard registered else { return }
+        observers[pid] = observer
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+    }
+
+    private func unwatch(_ pid: pid_t) {
+        guard let observer = observers.removeValue(forKey: pid) else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+    }
+
+    private func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private func isOrdinary(_ window: AXUIElement) -> Bool {
+        read(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole &&
+        read(window, kAXMinimizedAttribute) as? Bool != true &&
+        read(window, "AXFullScreen") as? Bool != true
+    }
+
+    private func frame(of window: AXUIElement) -> CGRect? {
+        var result = CGRect.zero
+        guard let position = read(window, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = read(window, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID(),
+              AXValueGetValue(position as! AXValue, .cgPoint, &result.origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &result.size) else { return nil }
+        return result
+    }
+
+    private func apply(_ target: CGRect, to window: AXUIElement, replacing frame: CGRect) -> Bool {
+        // A fit changes only one attribute, to avoid partially applied moves.
+        var target = target
+        let move = target.origin != frame.origin
+        let attribute = (move ? kAXPositionAttribute : kAXSizeAttribute) as CFString
+        var writable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(window, attribute, &writable) == .success, writable.boolValue,
+              let value = move ? AXValueCreate(.cgPoint, &target.origin) : AXValueCreate(.cgSize, &target.size)
+        else { return false }
+        return AXUIElementSetAttributeValue(window, attribute, value) == .success
+    }
+}
