@@ -59,6 +59,10 @@ struct ShelfEdgeReveal {
 
     mutating func update(pointer: CGPoint, shelf: CGRect, visible: Bool,
                          buttonsDown: Bool, now: TimeInterval) {
+        if buttonsDown && !isOpen {
+            enteredAt = nil
+            return
+        }
         if shelf.contains(pointer) {
             leftAt = nil
             // A user working in a timed reveal can stay past the deadline.

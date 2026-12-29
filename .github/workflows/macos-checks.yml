@@ -1,0 +1,19 @@
+name: macOS checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native app
+        run: ./Scripts/build.sh
+      - name: Run shelf regression checks
+        run: ./Scripts/test.sh

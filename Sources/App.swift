@@ -34,6 +34,13 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
     private let library = CaptureLibrary(folder: MacEasySnapshot.folder)
     private let settings = CaptureSettings(folder: MacEasySnapshot.folder)
     private let reservation = WindowReservation()
+    private let shortcuts = ScreenshotShortcuts()
+    private let snapPreview = WindowSnapPreview()
+    private var dragMonitor: Any?
+    private var externalButtonDown = false
+    private var externalDragging = false
+    private var snapDrag: WindowSnapDrag?
+    private var snapCandidate: ScreenWindow?
     private let panel = ShelfPanel()
     private let shelf = ShelfView(frame: .zero)
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -110,6 +117,11 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         }
         library.onError = { [weak self] in self?.report($0) }
         hasAccess = reservation.isTrusted
+        shortcuts.onError = { [weak self] in self?.report($0) }
+        shortcuts.start()
+        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            self?.externalMouse(event)
+        }
         configureCapture()
         position()
         let center = NSWorkspace.shared.notificationCenter
@@ -159,7 +171,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         let text = isHidden || !panel.isVisible
             ? "Click to show Mac Easy Snapshot"
             : "Mac Easy Snapshot • \(count) \(count == 1 ? "screenshot" : "screenshots")"
-        statusItem.button?.toolTip = lastError ?? text + "\nPress and hold for full-screen settings."
+        statusItem.button?.toolTip = lastError ?? text + "\nPress and hold for shelf settings."
     }
 
     @objc private func workspaceChanged(_ notification: Notification) {
@@ -173,6 +185,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         guard let screen = NSScreen.screens.first else { return }
         let frame = ShelfStyle.frame(on: screen)
         if panel.frame != frame {
+            clearSnap()
             edge = ShelfEdgeReveal()
             shelf.gallery.clearHover()
             panel.setFrame(frame, display: true)
@@ -181,12 +194,19 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
                                  mode: mode, fitOrdinary: shouldFit)
         workArea = area
         let manage = !isHidden && hasAccess && (shouldFit || mode == .beside)
+        if !manage || mode != .beside { clearSnap() }
         reservation.update(manage ? area : nil)
         inspectWindows(force: true)
     }
 
     private func inspectWindows(force: Bool = false) {
         guard let area = workArea else { return }
+        if externalButtonDown && NSEvent.pressedMouseButtons == 0 && snapCandidate == nil {
+            externalButtonDown = false
+            externalDragging = false
+            clearSnap()
+            presentShelf()
+        }
         if isHidden {
             if force {
                 coverage = nil
@@ -213,6 +233,56 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func clearSnap() {
+        snapDrag = nil
+        snapCandidate = nil
+        snapPreview.hide()
+    }
+
+    private func externalMouse(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            externalButtonDown = true
+            externalDragging = false
+            clearSnap()
+            guard let area = workArea, !isHidden, hasAccess, mode == .beside,
+                  coverage?.kind != .split, coverage?.kind != .fullScreen else { return }
+            let point = area.quartzPoint(event.locationInWindow)
+            guard area.display.contains(point),
+                  let window = ScreenWindow.onScreen()?.first(where: { $0.frame.contains(point) }),
+                  window.level == 0, area.display.intersects(window.frame) else { return }
+            snapDrag = WindowSnapDrag(initial: window, start: point)
+        case .leftMouseDragged:
+            if !externalDragging {
+                externalDragging = true
+                edge = ShelfEdgeReveal()
+                presentShelf()
+            }
+            guard var drag = snapDrag, let area = workArea, !isHidden, hasAccess,
+                  mode == .beside else { clearSnap(); return }
+            let point = area.quartzPoint(event.locationInWindow)
+            let current = ScreenWindow.onScreen()?.first { $0.number == drag.initial.number && $0.owner == drag.initial.owner }
+            if drag.update(window: current, pointer: point, area: area) {
+                snapCandidate = current
+                snapPreview.show(area.appKitFrame(area.rightSnapFrame))
+            } else {
+                snapCandidate = nil
+                snapPreview.hide()
+            }
+            snapDrag = drag
+        case .leftMouseUp:
+            if let area = workArea, let candidate = snapCandidate, !isHidden, hasAccess,
+               area.isSnapEdge(area.quartzPoint(event.locationInWindow)) {
+                reservation.snap(candidate, in: area)
+            }
+            clearSnap()
+            externalButtonDown = false
+            externalDragging = false
+            presentShelf()
+        default: break
+        }
+    }
+
     private func updateEdgeWatch() {
         guard visibility.watchesEdge(enabled: revealAtEdge, mode: mode) else {
             edgeTimer?.invalidate()
@@ -222,10 +292,16 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         }
         guard edgeTimer == nil else { return }
         // A position check leaves the edge clickable by the foreground app.
-        // No global event hook or transparent window is needed.
+        // The edge watcher itself does not consume mouse events.
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self else { return }
             let wasOpen = self.edge.isOpen
+            if self.externalButtonDown && NSEvent.pressedMouseButtons == 0 {
+                self.externalButtonDown = false
+                self.externalDragging = false
+                self.clearSnap()
+                self.presentShelf()
+            }
             self.edge.update(pointer: NSEvent.mouseLocation, shelf: self.panel.frame,
                              visible: self.panel.isVisible, buttonsDown: NSEvent.pressedMouseButtons != 0,
                              now: ProcessInfo.processInfo.systemUptime)
@@ -254,8 +330,11 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
 
     private func presentShelf(raise: Bool = false) {
         let menuOpen = trackingMenu || shelf.gallery.isShowingMenu
-        let busy = edge.isOpen || shelf.gallery.isDragging || (panel.isVisible && menuOpen)
+        let externalDrag = externalDragging && NSEvent.pressedMouseButtons != 0 && !menuOpen && !shelf.gallery.isDragging
+        let busy = (!externalDrag && edge.isOpen) || shelf.gallery.isDragging || (panel.isVisible && menuOpen)
+        panel.ignoresMouseEvents = externalDrag
         let show = visibility.visible(at: ProcessInfo.processInfo.systemUptime, interacting: busy)
+            && !(externalDrag && visibility.covered && mode == .cover)
         if show {
             let level = max(NSWindow.Level.floating.rawValue, (coverage?.window.level ?? 0) + 1)
             if panel.level.rawValue != level { panel.level = NSWindow.Level(rawValue: level) }
@@ -310,7 +389,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func fullScreenMenu() -> NSMenu {
-        let menu = NSMenu(title: "Full Screen")
+        let menu = NSMenu(title: "Shelf Settings")
         menu.autoenablesItems = false
         menu.addItem(.sectionHeader(title: "Full Screen"))
         for option in FullScreenMode.allCases {
@@ -335,7 +414,66 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
             let access = menu.addItem(withTitle: "Allow Window Resizing…", action: #selector(toggleFitting), keyEquivalent: "")
             access.target = self
         }
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Screenshot Shortcuts"))
+        for action in ScreenshotAction.allCases {
+            let item = menu.addItem(withTitle: "\(action.title)    \(shortcuts.key(for: action).display)",
+                                    action: #selector(editShortcut(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: action.rawValue)
+            item.toolTip = "Click to customize. Area capture also supports Space for window capture."
+        }
+        let reset = menu.addItem(withTitle: "Reset to macOS Defaults", action: #selector(resetShortcuts), keyEquivalent: "")
+        reset.target = self
         return menu
+    }
+
+    @objc private func resetShortcuts() { shortcuts.reset() }
+
+    @objc private func editShortcut(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? NSNumber,
+              let action = ScreenshotAction(rawValue: id.uint32Value) else { return }
+        // Let the long-press menu finish tracking before starting a modal recorder.
+        DispatchQueue.main.async { [weak self] in self?.recordShortcut(action) }
+    }
+
+    private func recordShortcut(_ action: ScreenshotAction) {
+        let alert = NSAlert()
+        alert.messageText = action.title
+        alert.informativeText = "Press a combination containing Command, Option or Control. The native macOS shortcut remains available."
+        let display = NSTextField(labelWithString: shortcuts.key(for: action).display)
+        display.font = .monospacedSystemFont(ofSize: 22, weight: .medium)
+        display.alignment = .center
+        display.frame = NSRect(x: 0, y: 0, width: 280, height: 38)
+        alert.accessoryView = display
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: "Use macOS Default")
+        var recorded: ScreenshotKey?
+        let previous = NSWorkspace.shared.frontmostApplication
+        shortcuts.suspend()
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window === alert.window, let key = ScreenshotKey(event: event) else { return event }
+            recorded = key
+            display.stringValue = key.display
+            return nil
+        }
+        NSApp.activate()
+        let response = alert.runModal()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        shortcuts.resume()
+        let chosen = response == .alertThirdButtonReturn ? action.native :
+            (response == .alertFirstButtonReturn ? recorded : nil)
+        if let recorded = chosen {
+            if let error = shortcuts.set(recorded, for: action) {
+                let warning = NSAlert()
+                warning.messageText = error
+                warning.runModal()
+            } else if !recorded.matches(action.native) && !reservation.isTrusted {
+                requestWindowAccess()
+            }
+        }
+        if NSApp.isActive, let previous, previous.processIdentifier != getpid() { previous.activate() }
     }
 
     @objc private func toggleEdgeReveal() {
@@ -347,6 +485,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func selectMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let chosen = FullScreenMode(rawValue: raw) else { return }
+        clearSnap()
         mode = chosen
         if chosen == .beside && !reservation.isTrusted { requestWindowAccess() }
         position()
@@ -380,7 +519,7 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
         add("Open Screenshots Folder", "folder", #selector(openFolder))
         add("Delete All…", "trash", #selector(confirmDeletion), enabled: !library.shots.isEmpty && !clearing)
         menu.addItem(.separator())
-        add("Full Screen", "arrow.up.left.and.arrow.down.right", nil)
+        add("Shelf Settings", "gearshape", nil)
         menu.items.last?.submenu = fullScreenMenu()
         add(hasAccess ? "Keep Smaller Windows Clear" : "Allow Window Resizing…", "rectangle.righthalf.inset.filled",
             #selector(toggleFitting), checked: hasAccess && shouldFit)
@@ -462,6 +601,9 @@ final class ShelfDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         displayCheck?.invalidate()
+        if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
+        shortcuts.stop()
+        clearSnap()
         revealTimer?.invalidate()
         edgeTimer?.invalidate()
         permissionCheck?.invalidate()
