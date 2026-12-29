@@ -113,6 +113,15 @@ final class WindowReservation: NSObject {
         }
     }
 
+    func snap(_ candidate: ScreenWindow, in targetArea: ShelfWorkArea) {
+        guard area == targetArea, !inSplitView, isTrusted else { return }
+        cancelScan()
+        queue.async { [self] in
+            client.snap(candidate, in: targetArea)
+            DispatchQueue.main.async { self.schedule() }
+        }
+    }
+
     func stop() {
         area = nil
         cancelScan()
@@ -205,6 +214,29 @@ private final class WindowClient {
         else { return false }
         exiting = Exiting(pid: target.owner, window: window)
         return true
+    }
+
+    func snap(_ candidate: ScreenWindow, in area: ShelfWorkArea) {
+        guard AXIsProcessTrusted(), NSEvent.pressedMouseButtons == 0,
+              let current = ScreenWindow.onScreen()?.first(where: {
+                  $0.owner == candidate.owner && $0.number == candidate.number && $0.level == 0
+              }), abs(current.frame.width - candidate.frame.width) <= 2,
+              abs(current.frame.height - candidate.frame.height) <= 2,
+              abs(current.frame.minX - candidate.frame.minX) <= 48,
+              abs(current.frame.minY - candidate.frame.minY) <= 48 else { return }
+        let app = AXUIElementCreateApplication(candidate.owner)
+        guard let windows = read(app, kAXWindowsAttribute) as? [AXUIElement] else { return }
+        // Match the exact window's bounds, not whichever app happens to be focused.
+        let matches = windows.filter { window in
+            guard let bounds = frame(of: window), isOrdinary(window) else { return false }
+            return bounds.insetBy(dx: -2, dy: -2).contains(current.frame) &&
+                current.frame.insetBy(dx: -2, dy: -2).contains(bounds)
+        }
+        guard matches.count == 1, let window = matches.first, let frame = frame(of: window) else { return }
+        if apply(area.rightSnapFrame, to: window, replacing: frame) {
+            // This was an explicit user layout choice, not a reversible reservation.
+            adjustments.removeValue(forKey: window)
+        }
     }
 
     func fitWindows(in area: ShelfWorkArea, pids: Set<pid_t>) {
